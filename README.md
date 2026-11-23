@@ -38,14 +38,14 @@ We will compare our models against bookmaker-implied probabilities using:
 ## Project Structure
 
 - `data/` — Original tennis datasets
-- `cleaned_data/` — Processed training, validation, and testing datasets
-- `Tennis_Data_Cleaning.ipynb` — Data cleaning and feature preparation
+- `cleaned-data/` — Processed training, validation, and testing datasets
+- `Tennis_Data_Cleaning_Simplified_Verified.ipynb` — Data cleaning and feature preparation
 
 ## Running the Project
 
 1. Install the required Python libraries.
 2. Place the original CSV files in `data/`.
-3. Run `Tennis_Data_Cleaning.ipynb` to generate the cleaned datasets.
+3. Run `Tennis_Data_Cleaning_Simplified_Verified.ipynb` to generate the cleaned datasets.
 4. Use the generated training, validation, and testing files to train and evaluate the models.
 
 ## Team
