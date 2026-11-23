@@ -23,6 +23,8 @@ y = df['actual'].to_numpy(dtype=float)
 probs = {'bookmaker': df['bookmaker_probability'].to_numpy()}
 for name in MODELS:
     probs[name] = df[f'{name}_probability'].to_numpy()
+# simple ensemble: average the three models
+probs['ensemble'] = np.mean([probs[name] for name in MODELS], axis=0)
 
 # results table
 table = pd.DataFrame({name: scores(y, p) for name, p in probs.items()}).T
@@ -39,7 +41,7 @@ def per_match_losses(p):
 # bootstrap the difference (model - bookmaker), negative means the model is better
 book_brier, book_ll = per_match_losses(probs['bookmaker'])
 rows = []
-for name in MODELS:
+for name in MODELS + ['ensemble']:
     brier, ll = per_match_losses(probs[name])
     d_brier, d_ll = brier - book_brier, ll - book_ll
     boot_brier, boot_ll = [], []

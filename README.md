@@ -20,9 +20,13 @@ After cleaning and removing matches with missing or invalid opening odds, we hav
 
 ## ML Methods
 
-1. **Multilayer Perceptron (MLP)**: written from scratch in NumPy (backprop and SGD with momentum by hand)
+1. **Multilayer Perceptron (MLP)**: written from scratch in NumPy (backprop, SGD with momentum and L2 by hand)
 2. **Bayesian Logistic Regression**: Gaussian prior, MAP fit, Laplace approximation for the posterior. Prior strength picked on validation
 3. **1D Convolutional Neural Network (CNN)**: PyTorch, convolves over each player's last 10 matches and combines that with the tabular features
+
+Features: bookmaker opening odds (as log-odds), overall and surface Elo ratings, prior win rates, recent form, rest days, tournament level, gender and surface. Everything only uses matches from before the match date.
+
+The MLP and CNN learn a correction on top of the bookmaker's log-odds (the bookmaker is added to the output before the sigmoid), so they start from the bookmaker's prediction and only have to learn where it's wrong. This worked a lot better than predicting from scratch.
 
 All models use opening odds only, since closing odds aren't known before the match.
 Train: 2021–2024, validation: 2025, test: 2026.
