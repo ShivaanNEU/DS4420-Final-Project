@@ -1,21 +1,19 @@
-"""1D CNN for tennis prediction using each player's 10 preceding matches.
-
-Requires: numpy, pandas, torch. Run from the repository root.
-Uses opening odds (not closing odds) and past-match histories only.
+"""1D CNN over each player's last 10 matches, combined with the tabular features.
+Run from the repo root: python cnn.py
 """
-
-from pathlib import Path
 import copy
-import random
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
+from utils import DATA_DIR, OUTPUT_DIR, load_split, scores, save_predictions
 
-DATA = Path('cleaned-data')
-OUT = Path('model-results')
-SEED = 42
+np.random.seed(42)
+torch.manual_seed(42)
+torch.set_num_threads(4)  # more threads was slower on our laptops
+
 HISTORY_LENGTH = 10
 BATCH_SIZE = 1024
 EPOCHS = 15
@@ -23,55 +21,45 @@ PATIENCE = 4
 LR = 0.001
 
 
-def build_history(matches):
-    """Shape (matches, 2 players, 10 past matches, 3 values).
-
-    Values: past win, same-surface indicator, years since past match.
-    Past matches on the same day are deliberately excluded.
+def build_history(matches, history):
+    """Returns an array of shape (matches, 2 players, 10 past matches, 4 channels).
+    Channels: won, same surface as this match, years ago (scaled to 0-1), and a mask
+    so padding (no earlier match) isn't confused with a loss.
+    Only matches from before the match date are used.
     """
-    history_rows = []
-    for side in (1, 2):
-        rows = matches[['match_id', 'match_day', 'surface', f'joueur{side}_id', 'winner_player1']].copy()
-        rows.columns = ['match_id', 'match_day', 'surface', 'player_id', 'winner_player1']
-        rows['win'] = (rows['winner_player1'] == (1 if side == 1 else 0)).astype('float32')
-        history_rows.append(rows[['match_id', 'match_day', 'surface', 'player_id', 'win']])
-    long = pd.concat(history_rows, ignore_index=True)
-    long = long.sort_values(['player_id', 'match_day', 'match_id'], kind='stable')
+    # player_history.csv is already sorted by player and date
     lookup = {}
-    for player_id, rows in long.groupby('player_id', sort=False):
-        lookup[player_id] = (
-            rows['match_day'].to_numpy(dtype='datetime64[D]').astype('int64'),
-            rows['win'].to_numpy(dtype='float32'),
-            rows['surface'].astype(str).to_numpy(),
-        )
+    for pid, rows in history.groupby('player_id', sort=False):
+        lookup[pid] = (rows['match_day'].to_numpy(dtype='datetime64[D]').astype(int),
+                       rows['win'].to_numpy(dtype='float32'),
+                       rows['surface'].astype(str).to_numpy())
 
-    sequences = np.zeros((len(matches), 2, HISTORY_LENGTH, 3), dtype='float32')
-    # Valid-history flag is an extra channel to distinguish padding from a real loss.
-    masks = np.zeros((len(matches), 2, HISTORY_LENGTH, 1), dtype='float32')
-    dates = matches['match_day'].to_numpy(dtype='datetime64[D]').astype('int64')
-    surfaces = matches['surface'].astype(str).to_numpy()
-    for side, column in enumerate(['joueur1_id', 'joueur2_id']):
-        for i, player_id in enumerate(matches[column].to_numpy()):
-            if player_id not in lookup:
+    out = np.zeros((len(matches), 2, HISTORY_LENGTH, 4), dtype='float32')
+    days_now = matches['match_day'].to_numpy(dtype='datetime64[D]').astype(int)
+    surface_now = matches['surface'].astype(str).to_numpy()
+    for side, col in enumerate(['joueur1_id', 'joueur2_id']):
+        for i, pid in enumerate(matches[col].to_numpy()):
+            if pid not in lookup:
                 continue
-            days, wins, past_surfaces = lookup[player_id]
-            end = np.searchsorted(days, dates[i], side='left')
+            days, wins, surfaces = lookup[pid]
+            end = np.searchsorted(days, days_now[i], side='left')  # first match on/after today
             start = max(0, end - HISTORY_LENGTH)
-            count = end - start
-            if count == 0:
+            n = end - start
+            if n == 0:
                 continue
-            sl = slice(HISTORY_LENGTH - count, HISTORY_LENGTH)
-            sequences[i, side, sl, 0] = wins[start:end]
-            sequences[i, side, sl, 1] = (past_surfaces[start:end] == surfaces[i]).astype('float32')
-            sequences[i, side, sl, 2] = np.minimum((dates[i] - days[start:end]) / 365.0, 5.0) / 5.0
-            masks[i, side, sl, 0] = 1.0
-    return np.concatenate([sequences, masks], axis=-1)
+            # most recent match goes in the last slot, padding at the front
+            sl = slice(HISTORY_LENGTH - n, HISTORY_LENGTH)
+            out[i, side, sl, 0] = wins[start:end]
+            out[i, side, sl, 1] = surfaces[start:end] == surface_now[i]
+            out[i, side, sl, 2] = np.minimum((days_now[i] - days[start:end]) / 365, 5) / 5
+            out[i, side, sl, 3] = 1
+    return out
 
 
 class TennisCNN(nn.Module):
-    def __init__(self, tabular_features):
+    def __init__(self, n_tabular):
         super().__init__()
-        # The same convolution processes both players' ordered match histories.
+        # same conv layers are shared by both players
         self.history_encoder = nn.Sequential(
             nn.Conv1d(4, 16, kernel_size=3, padding=1),
             nn.ReLU(),
@@ -81,133 +69,89 @@ class TennisCNN(nn.Module):
             nn.Flatten(),
         )
         self.classifier = nn.Sequential(
-            nn.Linear(32 + tabular_features, 32),
+            nn.Linear(16 * 2 + n_tabular, 32),
             nn.ReLU(),
             nn.Linear(32, 1),
         )
 
     def forward(self, history, tabular):
+        # Conv1d wants (batch, channels, length)
         p1 = self.history_encoder(history[:, 0].transpose(1, 2))
         p2 = self.history_encoder(history[:, 1].transpose(1, 2))
-        combined = torch.cat([p1, p2, tabular], dim=1)
-        return self.classifier(combined).squeeze(1)
+        return self.classifier(torch.cat([p1, p2, tabular], dim=1)).squeeze(1)
 
 
-def scores(y, p):
-    p = np.clip(p, 1e-7, 1 - 1e-7)
-    return {
-        'brier': float(np.mean((p - y) ** 2)),
-        'log_loss': float(np.mean(-y * np.log(p) - (1 - y) * np.log(1 - p))),
-        'accuracy': float(np.mean((p >= 0.5) == y)),
-    }
+# match info (dates, surface, player ids) and every player's past results
+info = pd.read_csv(DATA_DIR / 'all_clean_matches.csv',
+                   usecols=['match_id', 'match_day', 'surface', 'joueur1_id', 'joueur2_id'],
+                   parse_dates=['match_day']).set_index('match_id')
+history = pd.read_csv(DATA_DIR / 'player_history.csv', parse_dates=['match_day'])
 
+data = {}
+for split in ['train', 'validation', 'test']:
+    X, y, bookmaker, ids, features = load_split(split)
+    seq = build_history(info.loc[ids].reset_index(), history)
+    data[split] = (torch.tensor(seq), torch.tensor(X, dtype=torch.float32),
+                   torch.tensor(y, dtype=torch.float32), bookmaker, ids)
+    print(split, 'sequences:', seq.shape)
 
-def main():
-    random.seed(SEED)
-    np.random.seed(SEED)
-    torch.manual_seed(SEED)
-    torch.set_num_threads(min(4, torch.get_num_threads()))
-    OUT.mkdir(exist_ok=True)
+train_loader = DataLoader(TensorDataset(*data['train'][:3]), batch_size=BATCH_SIZE, shuffle=True)
+val_h, val_x, val_y = data['validation'][:3]
 
-    matches = pd.read_csv(DATA / 'all_clean_matches.csv', parse_dates=['match_day'])
-    matches = matches.sort_values(['match_day', 'match_id'], kind='stable').reset_index(drop=True)
-    if matches['match_id'].duplicated().any():
-        raise ValueError('Duplicate match IDs in cleaned matches')
-    print('Building historical sequences from', len(matches), 'matches...')
-    histories = build_history(matches)
-    print('History shape:', histories.shape)
-    del matches
+model = TennisCNN(len(features))
+optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+loss_fn = nn.BCEWithLogitsLoss()
 
-    sets = {}
-    for split in ('train', 'validation', 'test'):
-        matrix = pd.read_csv(DATA / f'{split}_model_matrix.csv')
-        # The original cleaning notebook sorts matches chronologically; use IDs
-        # to align safely even if a later cleaning run changes row order.
-        sets[split] = matrix
+train_losses, val_losses = [], []
+best_val = np.inf
+bad_epochs = 0
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    total = 0
+    for h, x, y in train_loader:
+        optimizer.zero_grad()
+        loss = loss_fn(model(h, x), y)
+        loss.backward()
+        optimizer.step()
+        total += loss.item() * len(y)
+    train_losses.append(total / len(data['train'][2]))
 
-    # Re-read only the ID column to align all rows with their history arrays.
-    # all_clean_matches is saved in chronological order by the cleaning pipeline.
-    # For robustness, reconstruct the sort order from dates and IDs.
-    all_keys = pd.read_csv(DATA / 'all_clean_matches.csv', usecols=['match_id', 'match_day'])
-    all_keys = all_keys.sort_values(['match_day', 'match_id'], kind='stable').reset_index(drop=True)
-    row_lookup = pd.Series(np.arange(len(all_keys)), index=all_keys['match_id'])
+    model.eval()
+    with torch.no_grad():
+        val_losses.append(loss_fn(model(val_h, val_x), val_y).item())
+    print(f'Epoch {epoch:02d} train_loss={train_losses[-1]:.5f} val_loss={val_losses[-1]:.5f}')
 
-    feature_cols = [c for c in sets['train'].columns if c not in (
-        'match_id', 'winner_player1', 'baseline_opening_prob_player1',
-        'baseline_closing_prob_player1')]
-    tensors = {}
-    for split, matrix in sets.items():
-        if matrix['match_id'].duplicated().any():
-            raise ValueError(f'Duplicate IDs in {split}')
-        indices = row_lookup.loc[matrix['match_id']].to_numpy()
-        x = matrix[feature_cols].to_numpy(dtype='float32')
-        y = matrix['winner_player1'].to_numpy(dtype='float32')
-        base = matrix['baseline_opening_prob_player1'].to_numpy(dtype='float32')
-        if not np.isfinite(x).all() or not np.isfinite(base).all():
-            raise ValueError(f'Nonfinite features or baseline in {split}')
-        tensors[split] = (torch.from_numpy(histories[indices].copy()),
-                          torch.from_numpy(x), torch.from_numpy(y), base, matrix['match_id'].to_numpy())
-        print(split, len(y), 'bookmaker:', scores(y, base))
-    del histories
+    # early stopping on validation loss
+    if val_losses[-1] < best_val - 1e-5:
+        best_val = val_losses[-1]
+        best_state = copy.deepcopy(model.state_dict())
+        bad_epochs = 0
+    else:
+        bad_epochs += 1
+        if bad_epochs == PATIENCE:
+            print('Early stopping')
+            break
 
-    def loader(split, shuffle=False):
-        h, x, y, _, _ = tensors[split]
-        return DataLoader(TensorDataset(h, x, y), batch_size=BATCH_SIZE, shuffle=shuffle)
+model.load_state_dict(best_state)
+model.eval()
+print()
+for split in ['validation', 'test']:
+    h, x, y, bookmaker, ids = data[split]
+    with torch.no_grad():
+        p = torch.sigmoid(model(h, x)).numpy()
+    y = y.numpy()
+    print(f'{split.upper()} bookmaker:', scores(y, bookmaker))
+    print(f'{split.upper()} CNN:      ', scores(y, p))
+    if split == 'test':
+        save_predictions('cnn', ids, y, bookmaker, p)
 
-    train_loader = loader('train', shuffle=True)
-    val_loader = loader('validation')
-    model = TennisCNN(len(feature_cols))
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
-    criterion = nn.BCEWithLogitsLoss()
-    best_loss = float('inf')
-    best_state = None
-    bad_epochs = 0
-    for epoch in range(1, EPOCHS + 1):
-        model.train()
-        total = 0.0
-        for h, x, y in train_loader:
-            optimizer.zero_grad()
-            logits = model(h, x)
-            loss = criterion(logits, y)
-            loss.backward()
-            optimizer.step()
-            total += loss.item() * len(y)
-        model.eval()
-        val_total = 0.0
-        with torch.no_grad():
-            for h, x, y in val_loader:
-                val_total += criterion(model(h, x), y).item() * len(y)
-        val_loss = val_total / len(tensors['validation'][2])
-        print(f'Epoch {epoch:02d}: train_loss={total / len(tensors["train"][2]):.5f} val_loss={val_loss:.5f}')
-        if val_loss < best_loss - 1e-5:
-            best_loss = val_loss
-            best_state = copy.deepcopy(model.state_dict())
-            bad_epochs = 0
-        else:
-            bad_epochs += 1
-            if bad_epochs >= PATIENCE:
-                print('Early stopping')
-                break
-    model.load_state_dict(best_state)
-    torch.save({'model': model.state_dict(), 'features': feature_cols,
-                'history_length': HISTORY_LENGTH}, OUT / 'cnn_history_weights.pt')
+torch.save(model.state_dict(), OUTPUT_DIR / 'cnn_weights.pt')
 
-    for split in ('validation', 'test'):
-        model.eval()
-        probabilities = []
-        with torch.no_grad():
-            for h, x, _ in loader(split):
-                probabilities.append(torch.sigmoid(model(h, x)).numpy())
-        p = np.concatenate(probabilities)
-        _, _, y_tensor, base, ids = tensors[split]
-        y = y_tensor.numpy()
-        print(split.upper(), 'CNN:', scores(y, p))
-        if split == 'test':
-            pd.DataFrame({'match_id': ids, 'actual': y.astype(int),
-                          'cnn_probability': p, 'bookmaker_probability': base}).to_csv(
-                OUT / 'cnn_test_predictions.csv', index=False)
-    print('Saved CNN weights and test predictions to', OUT)
-
-
-if __name__ == '__main__':
-    main()
+plt.plot(range(1, len(train_losses) + 1), train_losses, label='train')
+plt.plot(range(1, len(val_losses) + 1), val_losses, label='validation')
+plt.xlabel('epoch')
+plt.ylabel('log loss')
+plt.title('CNN training')
+plt.legend()
+plt.savefig(OUTPUT_DIR / 'cnn_loss_curve.png', dpi=120)
+print('Saved predictions, weights and loss curve to model-results/')
