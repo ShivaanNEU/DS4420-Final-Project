@@ -19,6 +19,7 @@ BATCH_SIZE = 1024
 EPOCHS = 15
 PATIENCE = 4
 LR = 0.001
+WEIGHT_DECAY = 1e-4  # L2 penalty, same idea as the MLP
 
 
 def build_history(matches, history):
@@ -73,12 +74,16 @@ class TennisCNN(nn.Module):
             nn.ReLU(),
             nn.Linear(32, 1),
         )
+        # start the output layer at 0 so training starts from the bookmaker's prediction
+        nn.init.zeros_(self.classifier[-1].weight)
+        nn.init.zeros_(self.classifier[-1].bias)
 
-    def forward(self, history, tabular):
+    def forward(self, history, tabular, offset):
         # Conv1d wants (batch, channels, length)
         p1 = self.history_encoder(history[:, 0].transpose(1, 2))
         p2 = self.history_encoder(history[:, 1].transpose(1, 2))
-        return self.classifier(torch.cat([p1, p2, tabular], dim=1)).squeeze(1)
+        # like the MLP, the network learns a correction to the bookmaker's log-odds
+        return self.classifier(torch.cat([p1, p2, tabular], dim=1)).squeeze(1) + offset
 
 
 # match info (dates, surface, player ids) and every player's past results
@@ -91,15 +96,17 @@ data = {}
 for split in ['train', 'validation', 'test']:
     X, y, bookmaker, ids, features = load_split(split)
     seq = build_history(info.loc[ids].reset_index(), history)
+    offset = np.log(bookmaker / (1 - bookmaker))  # bookmaker log-odds
     data[split] = (torch.tensor(seq), torch.tensor(X, dtype=torch.float32),
+                   torch.tensor(offset, dtype=torch.float32),
                    torch.tensor(y, dtype=torch.float32), bookmaker, ids)
     print(split, 'sequences:', seq.shape)
 
-train_loader = DataLoader(TensorDataset(*data['train'][:3]), batch_size=BATCH_SIZE, shuffle=True)
-val_h, val_x, val_y = data['validation'][:3]
+train_loader = DataLoader(TensorDataset(*data['train'][:4]), batch_size=BATCH_SIZE, shuffle=True)
+val_h, val_x, val_off, val_y = data['validation'][:4]
 
 model = TennisCNN(len(features))
-optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
 loss_fn = nn.BCEWithLogitsLoss()
 
 train_losses, val_losses = [], []
@@ -108,17 +115,17 @@ bad_epochs = 0
 for epoch in range(1, EPOCHS + 1):
     model.train()
     total = 0
-    for h, x, y in train_loader:
+    for h, x, off, y in train_loader:
         optimizer.zero_grad()
-        loss = loss_fn(model(h, x), y)
+        loss = loss_fn(model(h, x, off), y)
         loss.backward()
         optimizer.step()
         total += loss.item() * len(y)
-    train_losses.append(total / len(data['train'][2]))
+    train_losses.append(total / len(data['train'][3]))
 
     model.eval()
     with torch.no_grad():
-        val_losses.append(loss_fn(model(val_h, val_x), val_y).item())
+        val_losses.append(loss_fn(model(val_h, val_x, val_off), val_y).item())
     print(f'Epoch {epoch:02d} train_loss={train_losses[-1]:.5f} val_loss={val_losses[-1]:.5f}')
 
     # early stopping on validation loss
@@ -136,9 +143,9 @@ model.load_state_dict(best_state)
 model.eval()
 print()
 for split in ['validation', 'test']:
-    h, x, y, bookmaker, ids = data[split]
+    h, x, off, y, bookmaker, ids = data[split]
     with torch.no_grad():
-        p = torch.sigmoid(model(h, x)).numpy()
+        p = torch.sigmoid(model(h, x, off)).numpy()
     y = y.numpy()
     print(f'{split.upper()} bookmaker:', scores(y, bookmaker))
     print(f'{split.upper()} CNN:      ', scores(y, p))
